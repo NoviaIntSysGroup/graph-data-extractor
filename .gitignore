@@ -1,0 +1,64 @@
+# Archive files
+*.tar
+*.zip
+*.gzip
+*.gz
+
+# Data files
+*.csv
+*.txt
+*.parquet
+*.xls
+
+# External configurations
+.claude/
+.vscode/
+
+# Virtual envs
+.venv*
+
+# pytest
+.coverage
+
+# Pickle files
+*.pkl
+
+# Generated figures
+*.pdf
+*.png
+*.gif
+
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Jupyter Notebook
+.ipynb_checkpoints
+
+# Environments
+.env
+
+# Mac file systems
+*.DS_Store
+
+# Setup.py
+.eggs
+*.egg-info
+
+# LaTeX
+*.aux
+*.bbl
+*.bcf
+*.blg
+*.dvi
+*.log
+*.out
+*.synctex.gz
+*.toc
+*.xml
+
+# LaTeX build directories
+assets/temp/
+assets/build/
+
