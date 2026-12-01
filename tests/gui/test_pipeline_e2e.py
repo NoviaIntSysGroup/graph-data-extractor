@@ -1,5 +1,5 @@
-"""End-to-end test: synthetic image -> trace -> calibrate -> CSV, with known
-pixel<->data correspondence, verifying the saved values against ground truth.
+"""End-to-end test: synthetic image -> trace -> calibrate -> analysis trace -> CSV,
+with known pixel<->data correspondence, verifying the saved values against ground truth.
 """
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import csv
 import numpy as np
 import pytest
 
-from extractor.gui.app import write_csv
+from extractor.gui.app import store_traces, write_csv
 from extractor.processing.pathfinding import TracerParams
 from extractor.processing.tracer import build_cache, trace
 from extractor.schema import GraphAnalysis, LineInfo, TickLabel
@@ -43,8 +43,10 @@ def test_calibrate_trace_and_save_recovers_known_data_values(tmp_path):
     traced = {"GDP": result.path}
 
     analysis = GraphAnalysis(
-        x_ticks=[TickLabel(label="x0", value=X_CALIB[0][1]), TickLabel(label="x1", value=X_CALIB[1][1])],
-        y_ticks=[TickLabel(label="y0", value=Y_CALIB[0][1]), TickLabel(label="y1", value=Y_CALIB[1][1])],
+        x_ticks=[TickLabel(label="x0", value=X_CALIB[0][1], pixel=(X_CALIB[0][0], H - 1)),
+                 TickLabel(label="x1", value=X_CALIB[1][1], pixel=(X_CALIB[1][0], H - 1))],
+        y_ticks=[TickLabel(label="y0", value=Y_CALIB[0][1], pixel=(0, Y_CALIB[0][0])),
+                 TickLabel(label="y1", value=Y_CALIB[1][1], pixel=(0, Y_CALIB[1][0]))],
         x_scale="linear",
         y_scale="linear",
         lines=[LineInfo(label="GDP", color_hint="black")],
@@ -54,8 +56,13 @@ def test_calibrate_trace_and_save_recovers_known_data_values(tmp_path):
         y_label="Index",
     )
 
+    store_traces(analysis, traced)
+    line = GraphAnalysis.model_validate_json(analysis.model_dump_json()).lines[0]
+    assert line.trace_pixels == [(int(c), int(r)) for r, c in result.path]
+    assert len(line.trace) == len(result.path)
+
     out_path = tmp_path / "traced.csv"
-    write_csv(out_path, analysis, traced, X_CALIB, Y_CALIB, image_path="fake.png")
+    write_csv(out_path, analysis, image_path="fake.png")
 
     with open(out_path, newline="", encoding="utf-8") as f:
         lines = f.readlines()
@@ -84,3 +91,21 @@ def test_calibrate_trace_and_save_recovers_known_data_values(tmp_path):
     assert max(xs) > 750
     assert min(ys) < 250
     assert max(ys) > 950
+
+
+def test_blank_analysis_round_trips_and_stays_untraced_until_values_are_typed():
+    analysis = GraphAnalysis.blank()
+    analysis.lines.append(LineInfo(label="L", color_hint="", origin="human"))
+    for tick, pixel in zip((*analysis.x_ticks, *analysis.y_ticks), ((0, 79), (79, 79), (0, 79), (0, 0)), strict=True):
+        tick.pixel = pixel
+    path = np.array([(1, 1), (78, 78)])
+
+    store_traces(analysis, {"L": path})
+    assert analysis.lines[0].trace is None
+    assert analysis.lines[0].trace_pixels == [(1, 1), (78, 78)]
+
+    for tick, value in zip((*analysis.x_ticks, *analysis.y_ticks), (0, 79, 0, 79), strict=True):
+        tick.value = value
+    store_traces(analysis, {"L": path})
+    reloaded = GraphAnalysis.model_validate_json(analysis.model_dump_json())
+    assert reloaded.lines[0].trace == [(1.0, 78.0), (78.0, 1.0)]

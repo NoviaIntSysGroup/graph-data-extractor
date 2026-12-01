@@ -18,17 +18,18 @@
 
 <div align="center">
 
-`graph-tracer` extracts data from chart images. A vision-capable agent inspects the chart and sets the calibration ticks and tracing parameters; a human then clicks the calibration ticks and line waypoints, and the tool traces the curves automatically using a combination of ridge detection, color similarity, and patch embeddings.
+`graph-tracer` extracts data from chart images. A vision-capable agent inspects the chart and fills in everything: calibration ticks and their pixel positions, line waypoints, and tracing parameters. The tool traces the curves through the waypoints using a combination of ridge detection, color similarity, and patch embeddings, and a human accepts or corrects each tick and line.
 
 </div>
 
 
 ## Features
 
-- **Agent → human handoff**: a vision-capable agent inspects the chart and sets calibration ticks and tracing parameters; a human just clicks the points.
-- **Automatic curve tracing** combining ridge detection, color similarity, and optional patch embeddings, so a handful of waypoint clicks is enough.
-- **Two entry points**: an MCP server (`trace_chart`) for an agent to call directly, or a scriptable CLI for manual/agent-generated commands.
-- **CSV export** with a metadata header, readable via `pandas.read_csv(..., comment='#')`.
+- **Agent → human handoff**: a vision-capable agent inspects the chart and places the calibration ticks and line waypoints and sets the tracing parameters; a human just accepts or corrects each one.
+- **Automatic curve tracing** combining ridge detection, color similarity, and optional patch embeddings, so a few waypoints per line are enough. Waypoints snap onto the line, so the agent's estimates need not be exact.
+- **Two entry points**: an MCP server (`trace_chart`) for an agent to call directly, or a CLI that takes an analysis JSON file.
+- **One file per image**: the human's edits and each finished line's simplified trace are saved back into the analysis JSON, so it holds everything about the image and work can be continued later.
+- **Optional CSV export** of the traces with a metadata header, readable via `pandas.read_csv(..., comment='#')`.
 
 ## Requirements
 
@@ -46,47 +47,25 @@ uv sync
 
 ## Quick start
 
-<details open>
-<summary>bash</summary>
+### By hand
+
+Run the tracer with just the image:
 
 ```bash
-uv run graph-tracer \
-  --image example_graph.png \
-  --x-ticks "0:0" "24:24" \
-  --y-ticks "100:100" "1000:1000" \
-  --x-scale linear --y-scale log \
-  --x-label "Months since launch" --y-label "Value" --title "Startup Growth Metrics" \
-  --lines "Revenue:red solid:w_ridge=5:w_color=8" \
-          "Defect rate:blue solid:w_ridge=5:w_color=8" \
-          "Active users:blue dashed:w_ridge=5:w_color=1:w_emb=9"
+uv run graph-tracer --image example_graph.png
 ```
 
-</details>
+The window starts blank and you do everything yourself: for each tick, click it and type its value into the X1/X2/Y1/Y2 field (in either order), then **+ Add line** (last row of the step list) for each series and click its waypoints to trace it (a line row's **✕** deletes the line and its trace). Everything is saved to `example_graph_analysis.json` next to the image (`<image_stem>_analysis.json`, or `--analysis`): the ticks, lines and parameters, plus each finished line's `trace` (simplified `[x, y]` data values) and `trace_pixels` (the same points in image pixels). Running the same command again resumes the work. The **Export CSV** button additionally writes the traces to `<image_stem>_traces.csv` (or `--output`).
 
-<details>
-<summary>PowerShell</summary>
+### Agent-driven
 
-```powershell
-uv run graph-tracer `
-  --image example_graph.png `
-  --x-ticks "0:0" "24:24" `
-  --y-ticks "100:100" "1000:1000" `
-  --x-scale linear --y-scale log `
-  --x-label "Months since launch" --y-label "Value" --title "Startup Growth Metrics" `
-  --lines "Revenue:red solid:w_ridge=5:w_color=8" `
-          "Defect rate:blue solid:w_ridge=5:w_color=8" `
-          "Active users:blue dashed:w_ridge=5:w_color=1:w_emb=9"
-```
-
-</details>
-
-This opens the interactive window where a human clicks the calibration ticks and line waypoints, then saves the CSV. The intended workflow, though, is agent-driven: register the [MCP server](#mcp-server) so a vision-capable agent can inspect the chart, set every flag above itself, and launch the tracer pre-configured — the user just tells the agent to trace `path/to/image`, then clicks.
+The equivalent agentic workflow has a vision-capable agent prefill that same JSON, so the human only validates. Register the [MCP server](#mcp-server) and tell the agent to trace `path/to/image`: it inspects the chart, writes the analysis (tick values and pixel positions, line waypoints, tracing parameters) and launches the tracer. The window opens with every tick and line pre-placed, and the human presses Enter to accept each one or clicks to correct it.
 
 ---
 
 ## MCP server
 
-The package ships a [Model Context Protocol](https://modelcontextprotocol.io) server that exposes a single `trace_chart` tool. An agent with vision capability can call it directly — no manual flag-setting required.
+The package ships a [Model Context Protocol](https://modelcontextprotocol.io) server that exposes a single `trace_chart` tool. An agent with vision capability calls it with the analysis as structured arguments; the server writes it to `<image_stem>_analysis.json` next to the image and launches the tracer with it. If that file already exists, the human's saved work is resumed instead. Before launching, the server checks the call and returns an error listing every problem: an image it can't open, unknown fields (e.g. a misspelled `waypoint`), missing line colors, missing or equal tick values, values ≤ 0 on a log axis, duplicate line labels, pixels outside the image, or an invalid resumed file. If the tracer window crashes on startup, its error output is returned too.
 
 ### Claude Code
 
@@ -132,28 +111,33 @@ On Windows, use the `.exe` under `.venv\Scripts` instead, e.g. `C:\\Users\\you\\
 
 ## Parameters reference
 
+The analysis JSON (`GraphAnalysis` in `schema.py`) holds everything below. `uv run graph-tracer --schema` prints the full schema.
+
 ### Calibration
 
-Every traced pixel is converted to a data value by linear interpolation between two clicks per axis. `--x-ticks`/`--y-ticks` each take two `"label:value"` pairs:
+Every traced pixel is converted to a data value by linear interpolation between two ticks per axis. `x_ticks`/`y_ticks` each hold two `{"label", "value", "pixel"}` entries:
 
 - `label` — text shown to the human in the click prompt (e.g. `"1990"` → *"click the tick labeled 1990"*); should match what's printed on the axis.
 - `value` — the numeric data coordinate at that tick.
+- `pixel` — optional `[x, y]` position of the tick mark on its axis line (original image pixels, origin top-left). The GUI pre-places the tick, marked with `?`; the human presses Enter to accept it or clicks to correct it.
 
 Pick ticks as far apart as possible for a more accurate fit, use ones whose value you can read unambiguously, and stay on the axis grid line rather than a data line.
 
-`--x-scale`/`--y-scale` select `linear` (default, evenly spaced values) or `log` (powers of 10, decades, frequency bands, ...) — always set explicitly rather than relying on the default.
+`x_scale`/`y_scale` select `linear` (default, evenly spaced values) or `log` (powers of 10, decades, frequency bands, ...) — always set explicitly rather than relying on the default.
 
 ### Lines
 
-`--lines` takes one entry per data series: `"label:color_hint[:param=value]*"`, e.g.:
+`lines` holds one entry per data series:
 
-```bash
---lines "GDP:blue solid:w_ridge=8:w_color=5" "Inflation:red dashed:w_emb=9:w_color=1"
+```json
+{"label": "GDP", "color": "#1F77B4", "color_hint": "blue solid", "waypoints": [[80, 300], [600, 180]], "w_ridge": 8, "w_color": 5}
 ```
 
-- `label` — series name, written to the CSV column header.
+- `label` — series name, written to the CSV export.
+- `color` — the line's own color as `"#RRGGBB"`; waypoint snapping and the color cost follow it. Required from an agent calling `trace_chart`; lines without it (added in the GUI) sample the color at their waypoints.
 - `color_hint` — free-text description (e.g. `"red dashed"`); any CSS/SVG color keyword (e.g. `steelblue`, `darkorange`) sets the GUI swatch, otherwise a fallback palette color is assigned by line order.
-- per-line params (`w_ridge`, `w_color`, `w_emb`) override the matching global flag below for that line only; omit to inherit the global value. `--color-sigma` and `--bright-ridges` apply to every line uniformly and have no per-line override.
+- `waypoints` — optional `[x, y]` points on the line, in order along it (original image pixels, origin top-left): just the start and the end, plus the sharp corners only where the line is jagged. When the tracer opens, each agent-placed waypoint snaps to the middle of a nearby patch of the line's `color` (a dot's or marker's center, or the line's centerline) within `params.snap_radius` (default 8 px; 0 disables), so waypoints should stay clear of places where another line is drawn over this one. Clicked points stay exactly where they are put, as do waypoints of lines without a `color`. The GUI traces through them as soon as the line is reached; the human presses Enter to accept, or clicks/undoes waypoints to correct it.
+- per-line weights (`w_ridge`, `w_color`, `w_emb`) override the matching field in `params` for that line only; omit to inherit it. `color_sigma` and `bright_ridges` apply to every line uniformly and have no per-line override.
 
 **Weight selection by line type:**
 
@@ -166,53 +150,33 @@ Pick ticks as far apart as possible for a more accurate fit, use ones whose valu
 
 `w_emb` runs an extra ResNet forward pass over the whole image the first time any line needs it — leave it at 0 unless a line falls in the last row above.
 
-### Cost weights
+### Tracing parameters (`params`)
 
-| Flag | Default | Description |
-|------|---------|-------------|
-| `--w-ridge` | 3 | Ridge attraction weight (0–20); see line-type table above for tuning. |
-| `--w-color` | 3 | Color similarity attraction weight (0–20); see line-type table above for tuning. |
-| `--w-emb` | 0 | Patch-embedding attraction weight, coarse pass only (0–20); see line-type table above for tuning. |
-| `--color-sigma` | 0.3 | Gaussian bandwidth for color similarity in HSV-cylinder space. Lower for vivid saturated colors, higher for muted/pastel. |
+All optional; omit `params` entirely to use the defaults.
 
-### Ridge detection
+| Field | Default | Description |
+|-------|---------|-------------|
+| `w_ridge` | 3 | Ridge attraction weight (0–20); see line-type table above for tuning. |
+| `w_color` | 3 | Color similarity attraction weight (0–20); see line-type table above for tuning. |
+| `w_emb` | 0 | Patch-embedding attraction weight, coarse pass only (0–20); see line-type table above for tuning. |
+| `color_sigma` | 0.3 | Gaussian bandwidth for color similarity in HSV-cylinder space. Lower separates similar colors better, higher tolerates faded or noisy lines. |
+| `sigmas` | [1, 2, 4, 8] | Gaussian scales for ridge detection. Each value targets lines of approximately that width in pixels. Use smaller values for thin sharp lines, larger for thick or blurry ones. |
+| `bright_ridges` | false | Set for bright lines on a dark background. Default detects dark lines on a light background (typical for charts). |
+| `snap_radius` | 8 px | Agent waypoints snap onto the line's color within this radius when the tracer opens (0 disables). |
+| `linear_only` | false | Skip ridge/color tracing and connect waypoints with straight segments. |
+| `band_width` | 2 | Corridor margin around coarse path in patches |
+| `use_visvalingam` | true | Visvalingam-Whyatt simplification |
+| `visvalingam_min_area` | 100 px² | Minimum triangle area to keep |
+| `use_rdp` | true | Ramer-Douglas-Peucker simplification |
+| `rdp_epsilon` | 2.5 px | Max deviation from simplified polyline |
+| `resnet_layer` | 3 | ResNet-50 layer to embed from: 2 (finer, 8px cells), 3, or 4 (coarser, 32px cells) |
+| `device` | cpu | Torch device, e.g. `cuda` |
 
-| Flag | Default | Description |
-|------|---------|-------------|
-| `--sigmas` | 1 2 4 8 | Gaussian scales for ridge detection. Each value targets lines of approximately that width in pixels. Use smaller values for thin sharp lines, larger for thick or blurry ones. |
-| `--bright-ridges` | off | Set for bright lines on a dark background. Default detects dark lines on a light background (typical for charts). |
+`band_width`, `use_rdp`, `use_visvalingam`, and `resnet_layer` are fine at their defaults unless tracing quality suggests otherwise.
 
-### Pathfinding
+### Metadata (written to the CSV export's header)
 
-| Flag | Default | Description |
-|------|---------|-------------|
-| `--band-width` | 2 | Corridor margin around coarse path in patches |
-
-### Path simplification
-
-| Flag | Default | Description |
-|------|---------|-------------|
-| `--use-visvalingam` / `--no-use-visvalingam` | on | Visvalingam-Whyatt simplification |
-| `--visvalingam-min-area` | 100 px² | Minimum triangle area to keep |
-| `--use-rdp` / `--no-use-rdp` | on | Ramer-Douglas-Peucker simplification |
-| `--rdp-epsilon` | 2.5 px | Max deviation from simplified polyline |
-
-### Embedding
-
-| Flag | Default | Description |
-|------|---------|-------------|
-| `--resnet-layer` | 3 | ResNet-50 layer to embed from: 2 (finer, 8px cells), 3, or 4 (coarser, 32px cells) |
-| `--device` | cpu | Torch device, e.g. `cuda` |
-
-### Metadata (written to CSV header)
-
-| Flag | Description |
-|------|-------------|
-| `--title` | Chart title |
-| `--x-label` | X-axis label |
-| `--y-label` | Y-axis label |
-
-`--band-width`, `--use-rdp`, `--use-visvalingam`, and `--resnet-layer` are fine at their defaults unless tracing quality suggests otherwise.
+`title`, `x_label` and `y_label` are optional top-level fields.
 
 ---
 
@@ -221,7 +185,7 @@ Pick ticks as far apart as possible for a more accurate fit, use ones whose valu
 ```
 src/extractor/
 ├── schema.py       # Agent/human contract: GraphAnalysis, TickLabel, LineInfo
-├── cli.py          # `graph-tracer` entry point — parses flags, launches the GUI
+├── cli.py          # `graph-tracer` entry point — loads the analysis JSON, launches the GUI
 ├── mcp_server.py   # `graph-tracer-mcp` entry point — the trace_chart tool
 ├── gui/            # Interactive Qt window: calibrate -> trace -> save wizard
 └── processing/     # Ridge detection, embeddings, pathfinding — no UI code

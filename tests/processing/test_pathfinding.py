@@ -13,6 +13,7 @@ from extractor.processing.pathfinding import (
     TracerParams,
     euclidean_min_dist,
     rgb_to_hsv_cylinder,
+    snap_to_color,
     trace_lines,
 )
 
@@ -146,8 +147,9 @@ class TestTraceLinesDegenerateInputs:
         assert result.paths == []
 
     def test_identical_waypoints_do_not_crash(self):
-        cache = _cache(_noise_image(), TracerParams())
-        result = trace_lines([(20, 20), (20, 20)], cache, TracerParams())
+        params = TracerParams()
+        cache = _cache(_noise_image(), params)
+        result = trace_lines([(20, 20), (20, 20)], cache, params)
         assert len(result.paths) == 1
         np.testing.assert_array_equal(result.path[0], [20, 20])
         np.testing.assert_array_equal(result.path[-1], [20, 20])
@@ -339,3 +341,59 @@ class TestTraceLinesLinearOnly:
         result = trace_lines([(1, 1), (30, 20)], cache, self._params())
         assert result.fine_cost.shape == (40, 30)
         assert np.all(result.fine_cost == 0.0)
+
+
+@pytest.mark.parametrize("bright", [False, True], ids=["dark-on-light", "light-on-dark"])
+def test_ridge_strength_favors_lines_over_dots(bright):
+    img = np.full((64, 64, 3), 255, dtype=np.uint8)
+    img[:, 30:33] = 0       # vertical line
+    img[10:13, 5:8] = 0     # small dot, like a marker or a glyph
+    if bright:
+        img = 255 - img
+    ridge = _cache(img, TracerParams(sigmas=[1.0, 2.0, 4.0], bright_ridges=bright)).ridge_strength
+    assert ridge[40, 31] == pytest.approx(1.0)
+    assert ridge[11, 6] < 0.1
+
+
+def _marker_image() -> np.ndarray:
+    """A pale blue line at row 40 with a black-outlined square marker centred at column 60."""
+    img = np.full((80, 120, 3), 255, dtype=np.uint8)
+    img[39:42, :] = (150, 190, 235)
+    img[33:48, 53:68] = 0
+    img[35:46, 55:66] = (150, 190, 235)
+    return img
+
+
+@pytest.mark.parametrize("estimate", [(36, 56), (44, 64), (33, 60)])
+def test_snap_to_color_centres_on_the_marker_fill(estimate):
+    row, col = snap_to_color(_marker_image(), [estimate], "#96BEEB", TracerParams())[0]
+    assert abs(row - 40) <= 1 and abs(col - 60) <= 1
+
+
+@pytest.mark.parametrize("estimate", [(37, 27), (44, 32), (40, 36)])
+def test_snap_to_color_centres_on_a_dot(estimate):
+    img = np.full((80, 120, 3), 255, dtype=np.uint8)
+    rows, cols = np.indices(img.shape[:2])
+    for col in (30, 46):
+        img[np.hypot(rows - 40, cols - col) <= 2.5] = 0
+    assert snap_to_color(img, [estimate], "#000000", TracerParams()) == [(40, 30)]
+
+
+def test_snap_to_color_moves_onto_the_line_without_sliding_along_it():
+    assert snap_to_color(_marker_image(), [(45, 20)], "#96BEEB", TracerParams())[0] == (40, 20)
+
+
+def test_snap_to_color_leaves_waypoints_without_a_match_or_when_disabled():
+    img = _marker_image()
+    far = [(5, 20)]  # 34 px from the line
+    assert snap_to_color(img, far, "#96BEEB", TracerParams()) == far
+    assert snap_to_color(img, [(45, 20)], "#FF0000", TracerParams()) == [(45, 20)]
+    assert snap_to_color(img, [(45, 20)], "#96BEEB", TracerParams(snap_radius=0)) == [(45, 20)]
+
+
+def test_trace_starts_and_ends_on_the_given_waypoints():
+    params = TracerParams(w_emb=0.0, w_ridge=10.0, w_color=0.0)
+    cache = _cache(_horizontal_line_image(), params)
+    result = _trace_raw([(36, 10), (44, 200)], cache, params)
+    assert tuple(result.path[0]) == (36, 10)
+    assert tuple(result.path[-1]) == (44, 200)

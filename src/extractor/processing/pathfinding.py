@@ -7,13 +7,16 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 if TYPE_CHECKING:
     pass
 
 # Per-pixel cost floor — see its use in trace_lines() for why this is needed.
 _MIN_STEP_COST = 0.01
+
+# HSV-cylinder distance within which a pixel counts as the line's colour when snapping.
+_SNAP_COLOR_DIST = 0.3
 
 
 # ---------------------------------------------------------------------------
@@ -26,6 +29,8 @@ class TracerParams(BaseModel):
     Fields marked "Infer from image" are the ones an AI agent should adjust
     by looking at the graph. All others can be left at their defaults.
     """
+
+    model_config = ConfigDict(extra="forbid")  # a misspelled field is an error, not ignored
 
     # --- Agent should infer these from the image ---
     sigmas: list[float] = Field(
@@ -70,13 +75,22 @@ class TracerParams(BaseModel):
         default=0.3,
         gt=0,
         description=(
-            "Infer from image. Color similarity bandwidth in HSV-cylinder space. "
-            "0.1–0.2 for vivid saturated colors, 0.3–0.5 for muted or pastel. "
+            "Color similarity bandwidth in HSV-cylinder space. Lower separates "
+            "similar colors better, higher tolerates faded or noisy lines. "
             "Must be > 0 — it's a Gaussian denominator."
         ),
     )
 
     # --- User configures once, leave at defaults unless you know better ---
+    snap_radius: float = Field(
+        default=8.0,
+        ge=0,
+        description=(
+            "When the tracer opens, each agent waypoint on a line with a color moves "
+            "to the middle of a patch of that color (dot, marker centre or centreline) "
+            "within this many pixels of it (0 disables). Clicked points never move."
+        ),
+    )
     linear_only: bool = Field(
         default=False,
         description=(
@@ -184,6 +198,7 @@ def trace_lines(
     waypoints: list[tuple[int, int]],
     cache: PathfindingCache,
     params: TracerParams,
+    color: str | None = None,
 ) -> PathResult:
     """Two-pass path tracing through ordered pixel waypoints.
 
@@ -193,11 +208,13 @@ def trace_lines(
     Parameters
     ----------
     waypoints:
-        Ordered (row, col) pixel coordinates — the user's clicked points on one line.
+        Ordered (row, col) pixel coordinates of points on one line.
     cache:
         Pre-computed per-image features (build once per image).
     params:
         Tracing weights and algorithm settings.
+    color:
+        The line's "#RRGGBB" colour; if None, the colours at the waypoints are used.
 
     Returns
     -------
@@ -245,7 +262,8 @@ def trace_lines(
     d_ridge = _obs_dissim(cache.ridge_strength)
 
     pos_px_idx = np.array([r * w + c for r, c in waypoints], dtype=np.int64)
-    color_dist = euclidean_min_dist(cache.pixels_hsv_cyl, cache.pixels_hsv_cyl[pos_px_idx])
+    color_refs = cache.pixels_hsv_cyl[pos_px_idx] if color is None else _hex_to_hsv_cylinder(color)
+    color_dist = euclidean_min_dist(cache.pixels_hsv_cyl, color_refs)
     d_color = (
         1.0 - np.exp(-(color_dist ** 2) / (2.0 * params.color_sigma ** 2))
     ).reshape(h, w).astype(np.float32)
@@ -396,6 +414,51 @@ def trace_lines(
     )
 
 
+def snap_to_color(
+    image_rgb: np.ndarray,
+    waypoints: list[tuple[int, int]],
+    color: str,
+    params: TracerParams,
+) -> list[tuple[int, int]]:
+    """Move each estimated (row, col) waypoint to the middle of a nearby patch of the line's `color`.
+
+    The target is the nearest pixel within `params.snap_radius` that is less than 1 px short
+    of the greatest depth there (a marker's centre, a line's centreline). If its patch
+    spans at most the radius (a dot), the patch's centre is used. No match: stays put.
+    """
+    from scipy.ndimage import distance_transform_edt, find_objects, label  # noqa: PLC0415
+
+    radius = params.snap_radius
+    if radius <= 0:
+        return waypoints
+    h, w = image_rgb.shape[:2]
+    reference = _hex_to_hsv_cylinder(color)
+    margin = 2 * math.ceil(radius)  # patch depths are measured this far around a waypoint
+    snapped = []
+    for row, col in waypoints:
+        top, left = max(row - margin, 0), max(col - margin, 0)
+        crop = image_rgb[top:min(row + margin + 1, h), left:min(col + margin + 1, w)]
+        pixels = rgb_to_hsv_cylinder(crop.reshape(-1, 3).astype(np.float32) / 255.0)
+        matches = np.linalg.norm(pixels - reference, axis=1) < _SNAP_COLOR_DIST
+        matches = matches.reshape(crop.shape[:2])
+        # Each matching pixel's distance to the patch edge; the padding bounds patches at the crop.
+        depth = distance_transform_edt(np.pad(matches, 1))[1:-1, 1:-1]
+        rows, cols = np.indices(depth.shape)
+        dist = np.hypot(rows + top - row, cols + left - col)
+        reachable = (dist <= radius) & (depth > 0)
+        if not reachable.any():
+            snapped.append((row, col))
+            continue
+        deep = reachable & (depth > depth[reachable].max() - 1)
+        r, c = np.unravel_index(np.argmin(np.where(deep, dist, np.inf)), depth.shape)
+        patches, _ = label(matches, structure=np.ones((3, 3)))
+        patch = patches[r, c]
+        if all(s.stop - s.start <= radius for s in find_objects(patches)[patch - 1]):
+            r, c = np.argwhere(patches == patch).mean(axis=0).round()
+        snapped.append((int(r) + top, int(c) + left))
+    return snapped
+
+
 def _trace_linear(waypoints: list[tuple[int, int]], h: int, w: int) -> PathResult:
     """Straight-line connection between waypoints, routed by the same
     shortest-path MST as the traced mode — just using pixel distance as the
@@ -487,6 +550,12 @@ def rgb_to_hsv_cylinder(pixels_rgb: np.ndarray) -> np.ndarray:
 
     angle = 2.0 * math.pi * h
     return np.stack([s * np.cos(angle), s * np.sin(angle), v], axis=1).astype(np.float32)
+
+
+def _hex_to_hsv_cylinder(color: str) -> np.ndarray:
+    """'#RRGGBB' → (1, 3) HSV-cylinder."""
+    rgb = np.array([[int(color[i:i + 2], 16) for i in (1, 3, 5)]], dtype=np.float32) / 255.0
+    return rgb_to_hsv_cylinder(rgb)
 
 
 def euclidean_min_dist(pixels: np.ndarray, queries: np.ndarray) -> np.ndarray:

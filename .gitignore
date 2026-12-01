@@ -62,3 +62,10 @@ __pycache__/
 assets/temp/
 assets/build/
 
+
+# Keep these despite *.png above: test fixtures and the README's example chart
+!tests/fixtures/*.png
+!/example_graph.png
+
+# Per-chart analysis files written by graph-tracer
+*_analysis.json

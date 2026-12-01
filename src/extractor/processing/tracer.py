@@ -23,6 +23,7 @@ def trace(
     waypoints: list[tuple[int, int]],
     params: TracerParams,
     cache: PathfindingCache | None = None,
+    color: str | None = None,
 ) -> PathResult:
     """Trace a single line through ordered waypoints.
 
@@ -31,4 +32,4 @@ def trace(
     """
     if cache is None:
         cache = build_cache(image_rgb, params)
-    return trace_lines(waypoints, cache, params)
+    return trace_lines(waypoints, cache, params, color)

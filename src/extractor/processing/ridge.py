@@ -30,6 +30,8 @@ def multiscale_hessian_ridge(
     from scipy.ndimage import gaussian_filter  # lazy: avoid slow import at app startup
 
     gray = np.asarray(gray, dtype=np.float32)
+    if bright_ridges:
+        gray = 1.0 - gray  # a bright ridge is a dark ridge of the inverted image
     best_response = np.zeros_like(gray)
 
     for sigma in sigmas:
@@ -43,17 +45,14 @@ def multiscale_hessian_ridge(
 
         # Closed-form eigenvalues of the symmetric 2×2 Hessian:
         #   λ = (Drr + Dcc)/2  ±  sqrt(((Drr - Dcc)/2)² + Drc²)
-        # λ1 is the eigenvalue with the larger absolute value (most curved).
         half_trace = (Drr + Dcc) * 0.5
         discriminant = np.sqrt(np.maximum(((Drr - Dcc) * 0.5) ** 2 + Drc**2, 0.0))
-        lam1 = half_trace + discriminant   # larger eigenvalue
+        across = half_trace + discriminant  # curvature across a dark line: large, positive
+        along = half_trace - discriminant   # curvature along it: near zero
 
-        # Ridge response: at a bright ridge both eigenvalues are negative,
-        # so -lam1 (the most-negative) gives the strongest positive response.
-        if bright_ridges:
-            response = np.maximum(0.0, -lam1)
-        else:
-            response = np.maximum(0.0, lam1)
+        # A line curves strongly across and barely along; a dot (text, marker)
+        # curves equally both ways, so subtracting |along| suppresses it.
+        response = np.maximum(0.0, across - np.abs(along))
 
         best_response = np.maximum(best_response, response)
 

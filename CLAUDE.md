@@ -41,15 +41,8 @@ This project uses `uv` for dependency management. All Python commands should be 
 
 ```bash
 # Run the graph-tracer CLI (extract data series from a chart image) — see README.md Quick start
-uv run graph-tracer \
-  --image example_graph.png \
-  --x-ticks "0:0" "24:24" \
-  --y-ticks "100:100" "1000:1000" \
-  --x-scale linear --y-scale log \
-  --x-label "Months since launch" --y-label "Value" --title "Startup Growth Metrics" \
-  --lines "Revenue:red solid:w_ridge=5:w_color=8" \
-          "Defect rate:blue solid:w_ridge=5:w_color=8" \
-          "Active users:blue dashed:w_ridge=5:w_color=1:w_emb=9"
+uv run graph-tracer --image example_graph.png --analysis example_graph_analysis.json
+uv run graph-tracer --schema   # print the GraphAnalysis JSON schema
 ```
 
 ```bash
@@ -66,14 +59,14 @@ uv run ruff check .
 
 The driving layer (`schema.py`, `cli.py`, `mcp_server.py`, `gui/`) drives `processing/` — no UI code in the processing layer.
 
-**`src/extractor/schema.py`** — The agent/human contract: `GraphAnalysis`, `TickLabel`, `LineInfo` (re-exports `TracerParams` from `processing/pathfinding.py`, its single source of truth).
+**`src/extractor/schema.py`** — The agent/human contract: `GraphAnalysis`, `TickLabel`, `LineInfo`, plus `AGENT_GUIDE` on how an agent fills them in (re-exports `TracerParams` from `processing/pathfinding.py`, its single source of truth).
 
-**`src/extractor/cli.py`** — Production CLI entry point (`graph-tracer`). Parses agent-supplied flags into a `GraphAnalysis`, then launches `gui.app.TracingApp`.
+**`src/extractor/cli.py`** — Production CLI entry point (`graph-tracer`). Loads an analysis JSON into a `GraphAnalysis` (`--analysis`, default `<image_stem>_analysis.json`; if it doesn't exist, `GraphAnalysis.blank()` and the human fills in everything in the GUI), then launches `gui.app.TracingApp`.
 
-**`src/extractor/mcp_server.py`** — MCP entry point (`trace_chart` tool). Builds the same CLI invocation and launches it as a subprocess (the GUI needs its own console/desktop access, notably on Windows).
+**`src/extractor/mcp_server.py`** — MCP entry point (`trace_chart` tool). Checks the call before launching (image opens, `GraphAnalysis.agent_problems()` against the image size, resumed file valid) and raises an error listing every problem; returns the GUI's stderr if it exits within 5 s. Writes the agent's `GraphAnalysis` to `<image_stem>_analysis.json` (unless it already exists, which resumes the human's work) and launches the CLI with it as a subprocess (the GUI needs its own console/desktop access, notably on Windows).
 
-**`src/extractor/gui/`** — The interactive Qt window. Human clicks calibration ticks and waypoints; tool writes CSV. The `PathfindingCache` is built lazily on first trace (after the second waypoint click) so the window appears immediately on startup.
-- `app.py` — `TracingApp`: the calibrate → trace → save wizard (state machine, panel UI, step list, CSV export).
+**`src/extractor/gui/`** — The interactive Qt window. Human accepts or corrects the agent-placed calibration ticks and waypoints. Every edit, and each finished line's simplified trace (`LineInfo.trace`/`trace_pixels`, hidden from the agent's schema), is saved back into the analysis JSON — one file per image, and re-opening it resumes the work. `TickLabel.origin`/`LineInfo.origin` (also hidden) mark what the human placed or finished; on re-open only `"agent"` items ask for approval. A tick's `value` may be null (blank start) until the human types it; lines can be added with the step list's **+ Add line** row and deleted with a line row's **✕**. CSV is an optional export of it. The `PathfindingCache` is built lazily on first trace (after the second waypoint click) so the window appears immediately on startup.
+- `app.py` — `TracingApp`: the calibrate → trace → save wizard (state machine, panel UI, step list, saving traces to the JSON, CSV export).
 - `image_view.py` — `ImageView`: the chart view + loupe magnifier, self-contained.
 - `calibration.py` — `axis_value()`/`to_data()`: the pixel↔data coordinate transform (linear/log), pure and unit-tested.
 
@@ -87,8 +80,8 @@ The driving layer (`schema.py`, `cli.py`, `mcp_server.py`, `gui/`) drives `proce
 
 ## Intended use case
 
-**Agent → Human handoff workflow:** an agent (vision-capable) inspects the chart image, chooses `TracerParams` and calibration ticks/line labels, then launches `graph-tracer` (CLI) or calls `trace_chart` (MCP). Either way, a human then takes over in the GUI: clicks the four calibration ticks, clicks waypoints on each line, and saves the CSV.
+**Agent → Human handoff workflow:** an agent (vision-capable) inspects the chart image, chooses `TracerParams`, calibration ticks and line labels, places tick and waypoint pixels, then launches `graph-tracer` (CLI) or calls `trace_chart` (MCP). Either way, a human then takes over in the GUI: accepts or corrects the four calibration ticks and each line's waypoints; the traces land in the analysis JSON.
 
 This is the primary design driver for `schema.py`/`cli.py`/`mcp_server.py`: get an agent's parameters into a `GraphAnalysis` with minimal human input. Optimize for **agent→human handoff**, not backwards compatibility or manual CLI usage.
 
-Parameter-selection guidance for agents (what `--w-ridge`, `--w-color`, etc. should be set to for a given chart) lives in the CLI's own `--help` text and in `mcp_server.py`'s `trace_chart` docstring, not in this file — an agent driving the installed CLI or MCP server won't have this file in context. Keep those two in sync with `TracerParams` when it changes.
+Parameter-selection guidance for agents (what `w_ridge`, `w_color`, waypoints etc. should be set to for a given chart) lives in `schema.py`'s `AGENT_GUIDE` and the schema field descriptions, not in this file — an agent driving the installed CLI or MCP server won't have this file in context. The CLI's `--help` and the `trace_chart` tool description both show `AGENT_GUIDE`; keep it in sync with `GraphAnalysis`/`TracerParams` when they change.

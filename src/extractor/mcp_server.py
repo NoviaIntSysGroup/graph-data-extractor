@@ -1,100 +1,80 @@
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
+from PIL import Image
+from pydantic import ValidationError
 
-from extractor.schema import GraphAnalysis
+from extractor.schema import AGENT_GUIDE, GraphAnalysis
 
 mcp = FastMCP(
     "graph-tracer",
-    instructions=(
-        "Use trace_chart to extract data series from a chart image. "
-        "Inspect the image yourself to fill in all fields of GraphAnalysis."
-    ),
+    instructions="Use trace_chart to extract data series from a chart image.",
 )
 
+_DESCRIPTION = f"""\
+Launch the interactive graph tracer for a chart image.
 
-@mcp.tool()
+Ask for the image path if not given; don't guess it. Treat this description
+as the full contract; don't rely on the parameter schema alone, some MCP
+clients don't resolve nested object schemas.
+
+{AGENT_GUIDE}
+The analysis is saved next to the image as <image_stem>_analysis.json, the one
+file holding everything about the image: the GUI overwrites it with the
+human's edits and adds each finished line's simplified trace as "trace"
+([x, y] data values). If that file already exists, the human's saved work is
+resumed and the analysis you pass is ignored; delete the file to start over.
+
+Before launching, the analysis is checked against the image (unknown fields,
+missing line colors, missing or equal tick values, values <= 0 on a log
+axis, duplicate line labels, pixels outside the image); an error lists every
+problem found, so fix them all and call again.
+
+Opens an interactive window: the human accepts or corrects the 4 calibration
+ticks and each line's waypoints, and can optionally export the traces as CSV.
+"""
+
+
+@mcp.tool(description=_DESCRIPTION, structured_output=False)
 def trace_chart(
     image_path: str,
     analysis: GraphAnalysis,
     output_path: str | None = None,
 ) -> str:
-    """Launch the interactive graph tracer for a chart image.
-
-    Ask for the image path if not given; don't guess it. Inspect the image
-    and fill every field of `analysis` below. Treat this docstring as the
-    full contract — don't rely on the parameter schema alone, some MCP
-    clients don't resolve nested object schemas.
-
-    - x_ticks, y_ticks: exactly 2 each, as far apart as possible, from
-      clearly labeled axis ticks.
-      Each is {"label": <exact tick text, shown to the human as a click
-      prompt>, "value": <numeric data coordinate>}.
-    - x_scale, y_scale: "linear" or "log" — inspect the axis, don't assume.
-    - lines: one entry per visible series: {"label": <series name>,
-      "color_hint": <color as seen, e.g. "red dashed">, plus optional
-      per-line w_ridge/w_color/w_emb overrides — see matrix below}. A
-      CSS/SVG color keyword in color_hint (e.g. steelblue) sets the GUI
-      swatch; anything else falls back to a default palette.
-      Charts usually mix styles, so per-line overrides are the norm, not
-      the exception. Use this matrix as a starting point, then adjust
-      per-field:
-        Colored solid:         w_color=8-12, w_ridge=4-6,  w_emb=0
-        Black solid:           w_ridge=10-15, w_color=0-1, w_emb=0
-        Dashed, unique color:  w_color=8-12, w_ridge=4-6,  w_emb=0
-        Dashed, shared color:  w_emb=8-10, w_color=0-2,    w_ridge=4-6
-    - params.bright_ridges: set by inspecting the image — true if data
-      lines are brighter than the background, false (default) if they're
-      darker. It's the only field of params worth setting here: 
-      every other TracerParams field is CLI-only and ignored here.
-    - title, x_label, y_label: optional, from the chart if visible.
-
-    Minimal example:
-        {"x_ticks": [{"label": "0", "value": 0}, {"label": "24", "value": 24}],
-         "y_ticks": [{"label": "100", "value": 100}, {"label": "1000", "value": 1000}],
-         "x_scale": "linear", "y_scale": "log",
-         "lines": [{"label": "Revenue", "color_hint": "red solid"}],
-         "params": {}}
-
-    Opens an interactive window: the human clicks the 2 x-ticks then the 2
-    y-ticks, then waypoints along each line, then saves the CSV.
-    """
     path = Path(image_path)
-    out = output_path or str(path.with_name(path.stem + "_traces.csv"))
-    p = analysis.params
+    try:
+        with Image.open(path) as img:
+            width, height = img.size
+    except Exception as e:
+        raise ValueError(f"Cannot open image {path}: {e}") from e
 
-    def _build_line_arg(line):
-        """Build a line arg with optional per-line weight overrides."""
-        arg = f"{line.label}:{line.color_hint}"
-        if line.w_ridge is not None:
-            arg += f":w_ridge={line.w_ridge}"
-        if line.w_color is not None:
-            arg += f":w_color={line.w_color}"
-        if line.w_emb is not None:
-            arg += f":w_emb={line.w_emb}"
-        return arg
+    out = output_path or str(path.with_name(path.stem + "_traces.csv"))
+    analysis_file = path.with_name(path.stem + "_analysis.json")
+    resumed = analysis_file.exists()
+    if resumed:
+        try:
+            GraphAnalysis.model_validate_json(analysis_file.read_text(encoding="utf-8"))
+        except ValidationError as e:
+            raise ValueError(
+                f"The existing {analysis_file} (the human's saved work, resumed instead of "
+                f"your analysis) is invalid:\n{e}\nAsk the user whether to fix or delete it."
+            ) from e
+    else:
+        problems = analysis.agent_problems(width, height)
+        if problems:
+            raise ValueError("Fix the analysis and call again:\n- " + "\n- ".join(problems))
+        analysis_file.write_text(analysis.model_dump_json(indent=2), encoding="utf-8")
 
     cmd = [
         sys.executable, "-m", "extractor.cli",
         "--image", str(path),
-        "--x-ticks", *[f"{t.label}:{t.value}" for t in analysis.x_ticks],
-        "--y-ticks", *[f"{t.label}:{t.value}" for t in analysis.y_ticks],
-        "--x-scale", analysis.x_scale,
-        "--y-scale", analysis.y_scale,
-        "--lines",   *[_build_line_arg(line) for line in analysis.lines],
-        "--output",  out,
-        *(["--title",   analysis.title]   if analysis.title   else []),
-        *(["--x-label", analysis.x_label] if analysis.x_label else []),
-        *(["--y-label", analysis.y_label] if analysis.y_label else []),
-        "--w-ridge",     str(p.w_ridge),
-        "--w-color",     str(p.w_color),
-        "--w-emb",       str(p.w_emb),
+        "--analysis", str(analysis_file),
+        "--output", out,
     ]
-    if p.bright_ridges:
-        cmd.append("--bright-ridges")
 
     kwargs: dict = {}
     if os.name == "nt":
@@ -108,15 +88,33 @@ def trace_chart(
         kwargs["creationflags"] = subprocess.CREATE_NEW_CONSOLE
         kwargs["startupinfo"] = si
 
-    try:
-        proc = subprocess.Popen(cmd, **kwargs)
-    except Exception as e:
-        return f"Failed to launch graph-tracer.\nExecutable: {cmd[0]}\nError: {e}"
-    try:
-        proc.wait(timeout=5)
-        return f"graph-tracer exited unexpectedly (code {proc.returncode})."
-    except subprocess.TimeoutExpired:
-        return f"Launched. Output will be saved to: {out}"
+    # stderr goes to a temp file, not a pipe: nobody reads a pipe once the GUI outlives this call.
+    # Closing our handle is safe: the GUI keeps its own inherited one.
+    # stdin/stdout must not be the MCP protocol pipes: on Windows the GUI's Python hangs at
+    # startup on a pipe this server has a pending read on, and its output would corrupt the protocol.
+    with tempfile.TemporaryFile() as stderr:
+        try:
+            proc = subprocess.Popen(
+                cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr, **kwargs
+            )
+        except Exception as e:
+            raise ValueError(f"Failed to launch graph-tracer.\nExecutable: {cmd[0]}\nError: {e}") from e
+        try:
+            proc.wait(timeout=5)
+            stderr.seek(0)
+            tail = "\n".join(stderr.read().decode(errors="replace").strip().splitlines()[-15:])
+            raise ValueError(f"graph-tracer exited unexpectedly (code {proc.returncode}):\n{tail}")
+        except subprocess.TimeoutExpired:
+            pass
+    note = (
+        f"Resumed the existing {analysis_file}; the analysis you passed was not used. "
+        "Delete that file and call again to start over."
+        if resumed else f"Analysis saved to: {analysis_file}"
+    )
+    return (
+        f"Launched. {note}\nThe human's edits and finished traces are saved into it; "
+        f"an optional CSV export goes to: {out}"
+    )
 
 
 def main() -> None:

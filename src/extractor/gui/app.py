@@ -1,7 +1,9 @@
 """Interactive graph-tracing Qt window.
 
 Receives a pre-parsed GraphAnalysis (axis ticks, line labels, tracing params)
-and guides the user through calibration and line tracing, then saves a CSV.
+and guides the user through calibration and line tracing. Every edit, including
+each finished line's trace, is saved back into the analysis JSON; CSV is an
+optional export of it.
 
 Can be driven by the CLI (`cli.py`) or any other caller.
 """
@@ -13,7 +15,7 @@ import re
 from pathlib import Path
 
 import numpy as np
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import (
     QBrush,
     QColor,
@@ -35,6 +37,7 @@ from PyQt6.QtWidgets import (
     QGraphicsItem,
     QGraphicsScene,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -44,27 +47,28 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 from extractor.gui.calibration import to_data
 from extractor.gui.image_view import ACCENT_COLOR, TRACE_WIDTH, ImageView, cased_pens, contrast_outline
-from extractor.processing.pathfinding import PathfindingCache, TracerParams
+from extractor.processing.pathfinding import PathfindingCache, TracerParams, snap_to_color
 from extractor.processing.tracer import build_cache, trace
-from extractor.schema import GraphAnalysis
+from extractor.schema import GraphAnalysis, LineInfo
 
 _CALIB_X0, _CALIB_X1 = "calib_x0", "calib_x1"
 _CALIB_Y0, _CALIB_Y1 = "calib_y0", "calib_y1"
 _TRACING, _DONE = "tracing", "done"
 _CALIB_STEPS = (_CALIB_X0, _CALIB_X1, _CALIB_Y0, _CALIB_Y1)
+_ADD_LINE = "add_line"  # the step list's "+ Add line" row
 
 # Step-list row status -> (glyph, color). Kept together since every row picks
 # exactly one of these to render its status column.
 _STEP_STATUS_STYLE = {
     "current": ("▶", "#2f6feb"),   # ▶ blue
     "done": ("✓", "#2f9e44"),      # ✓ green
-    "skipped": ("–", "#9aa1ad"),   # – gray
     "pending": ("○", "#c7cbd3"),   # ○ light gray
 }
 
@@ -86,8 +90,12 @@ def _parse_hint_color(color_hint: str) -> QColor | None:
     return None
 
 
-def _fmt_num(v: float) -> str:
-    return f"{v:g}"
+def _fmt_num(v: float | None) -> str:
+    return "?" if v is None else f"{v:g}"
+
+
+# Tick-value spinbox value meaning "not entered yet" (shown as "?").
+_NO_VALUE = -1e9
 
 
 class _PlainNumberSpinBox(QDoubleSpinBox):
@@ -176,12 +184,14 @@ class TracingApp(QMainWindow):
         output_path: str,
         cache: PathfindingCache | None = None,
         image_path: str | None = None,
+        analysis_path: Path | None = None,
     ) -> None:
         super().__init__()
         self.image_rgb = image_rgb
         self.analysis = analysis
         self.output_path = output_path
         self._image_path = image_path
+        self._analysis_path = analysis_path
         self._h, self._w = image_rgb.shape[:2]
         self._cache: PathfindingCache | None = cache
 
@@ -193,7 +203,6 @@ class TracingApp(QMainWindow):
         self._segments: list[np.ndarray] = []
         self._traced: dict[str, np.ndarray] = {}
         self._traced_segs: dict[str, list[np.ndarray]] = {}
-        self._skipped: set[str] = set()
         self._waypoint_items: list = []
         self._segment_items: list = []
         self._live_params: TracerParams = analysis.params
@@ -206,13 +215,26 @@ class TracingApp(QMainWindow):
         # tick or any line (finished or not) via the step list, without losing
         # work already done elsewhere.
         self._line_waypoints: dict[int, list[tuple[int, int]]] = {}
+        for idx, line in enumerate(analysis.lines):
+            if not line.waypoints:
+                continue
+            points = [self._to_pixel(x, y)[::-1] for x, y in line.waypoints]
+            if line.origin == "agent" and line.color:  # estimates; a human's clicks stay put
+                points = snap_to_color(image_rgb, points, line.color, analysis.params)
+            self._line_waypoints[idx] = points
         self._finished_items: dict[int, list] = {}
         self._calib_positions: dict[str, tuple[int, int]] = {}
         self._calib_cross_items: dict[str, list] = {}
+        # Agent-suggested (col, row) per calibration tick, awaiting human accept.
+        self._calib_proposals: dict[str, tuple[int, int]] = {}
 
         self._setup_ui()
+        self._restore_human_work()
         self._seed_live_params()
         self._update_panel()
+        if self._phase == _TRACING:
+            # Deferred so the window shows before the first trace builds the cache.
+            QTimer.singleShot(0, lambda: (self._enter_line(self._line_idx), self._update_panel()))
 
     # ------------------------------------------------------------------
     # UI
@@ -319,7 +341,8 @@ class TracingApp(QMainWindow):
 
     def _build_calib_value_edit(self) -> QDoubleSpinBox:
         spin = _PlainNumberSpinBox()
-        spin.setRange(-1e9, 1e9)
+        spin.setRange(_NO_VALUE, 1e9)
+        spin.setSpecialValueText("?")
         spin.setDecimals(4)
         spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
         spin.setKeyboardTracking(False)  # only fires on Enter/focus-out, not per keystroke
@@ -386,13 +409,13 @@ class TracingApp(QMainWindow):
         return group
 
     def _build_param_spin(
-        self, minimum: float, maximum: float, step: float, decimals: int, handler=None
+        self, minimum: float, maximum: float, step: float, decimals: int, handler
     ) -> QDoubleSpinBox:
         spin = QDoubleSpinBox()
         spin.setRange(minimum, maximum)
         spin.setSingleStep(step)
         spin.setDecimals(decimals)
-        spin.valueChanged.connect(handler or self._on_params_changed)
+        spin.valueChanged.connect(handler)
         return spin
 
     def _build_line_weights_group(self) -> QWidget:
@@ -408,11 +431,11 @@ class TracingApp(QMainWindow):
 
         params_form = QFormLayout()
         params_form.setSpacing(4)
-        self._w_ridge_spin = self._build_param_spin(0.0, 20.0, 0.5, 1)
+        self._w_ridge_spin = self._build_param_spin(0.0, 20.0, 0.5, 1, lambda v: self._on_weight_changed("w_ridge", v))
         params_form.addRow("Ridge weight", self._w_ridge_spin)
-        self._w_color_spin = self._build_param_spin(0.0, 20.0, 0.5, 1)
+        self._w_color_spin = self._build_param_spin(0.0, 20.0, 0.5, 1, lambda v: self._on_weight_changed("w_color", v))
         params_form.addRow("Color weight", self._w_color_spin)
-        self._w_emb_spin = self._build_param_spin(0.0, 20.0, 0.5, 1)
+        self._w_emb_spin = self._build_param_spin(0.0, 20.0, 0.5, 1, lambda v: self._on_weight_changed("w_emb", v))
         params_form.addRow("Embedding weight", self._w_emb_spin)
         gv.addLayout(params_form)
 
@@ -453,13 +476,12 @@ class TracingApp(QMainWindow):
         bv.setContentsMargins(0, 0, 0, 0)
         bv.setSpacing(6)
 
-        self._skip_btn = QPushButton("Skip Line  [S]")
-        self._finish_btn = QPushButton("Finish Line  [F]")
+        self._accept_btn = QPushButton()
         self._undo_btn = QPushButton("Undo Waypoint  [Z]")
-        self._save_btn = QPushButton("💾  Save CSV")
+        self._save_btn = QPushButton("💾  Export CSV")
         self._save_btn.setObjectName("saveButton")
 
-        for btn in (self._skip_btn, self._finish_btn, self._undo_btn):
+        for btn in (self._accept_btn, self._undo_btn):
             btn.setFixedHeight(34)
         self._save_btn.setFixedHeight(42)
         sf = QFont()
@@ -467,21 +489,18 @@ class TracingApp(QMainWindow):
         sf.setBold(True)
         self._save_btn.setFont(sf)
 
-        self._skip_btn.clicked.connect(self._on_skip)
-        self._finish_btn.clicked.connect(self._on_finish)
+        self._accept_btn.clicked.connect(self._on_accept)
         self._undo_btn.clicked.connect(self._on_undo)
         self._save_btn.clicked.connect(self._on_save)
 
-        for btn in (self._skip_btn, self._finish_btn, self._undo_btn, self._save_btn):
+        for btn in (self._accept_btn, self._undo_btn, self._save_btn):
             bv.addWidget(btn)
         return bottom
 
     def keyPressEvent(self, event) -> None:
         key = event.key()
-        if key == Qt.Key.Key_S and self._phase == _TRACING:
-            self._on_skip()
-        elif key == Qt.Key.Key_F:
-            self._on_finish()
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self._on_accept()
         elif key == Qt.Key.Key_Z:
             self._on_undo()
         elif key == Qt.Key.Key_H:
@@ -497,15 +516,18 @@ class TracingApp(QMainWindow):
     # Click handler
     # ------------------------------------------------------------------
 
+    def _to_pixel(self, x: float, y: float) -> tuple[int, int]:
+        """(col, row) of image coordinate (x, y), clamped inside the image."""
+        return int(max(0, min(round(x), self._w - 1))), int(max(0, min(round(y), self._h - 1)))
+
     def _on_click(self, scene_x: float, scene_y: float) -> None:
-        col = int(max(0, min(scene_x, self._w - 1)))
-        row = int(max(0, min(scene_y, self._h - 1)))
+        col, row = self._to_pixel(scene_x, scene_y)
 
         if self._phase in _CALIB_STEPS:
-            self._set_calib_point(self._phase, col, row)
-            self._phase = self._next_calib_phase()
+            self._complete_calib_step(self._phase, col, row)
         elif self._phase == _TRACING:
             self._unfinish_current_line_if_needed()
+            self.analysis.lines[self._line_idx].origin = "human"
             self._waypoints.append((row, col))
             self._add_dot(col, row)
             self._line_waypoints[self._line_idx] = list(self._waypoints)
@@ -518,17 +540,71 @@ class TracingApp(QMainWindow):
     # Button handlers
     # ------------------------------------------------------------------
 
-    def _on_skip(self) -> None:
-        if self._phase != _TRACING:
+    def _on_accept(self) -> None:
+        """Accept the current step: the suggested calibration tick, or the traced line."""
+        if self._phase == _TRACING:
+            self._on_finish()
             return
-        self._skipped.add(self.analysis.lines[self._line_idx].label)
-        self._line_waypoints.pop(self._line_idx, None)
-        self._clear_line_graphics()
-        self._advance()
+        proposal = self._calib_proposals.get(self._phase)
+        if proposal is None:
+            return
+        self._complete_calib_step(self._phase, *proposal)
+        self._update_panel()
+
+    def _on_add_line(self) -> None:
+        """Ask for a series name, append a human-made line, and trace it now if calibrated."""
+        labels = {li.label for li in self.analysis.lines}
+        default = next(f"Line {n}" for n in range(1, len(labels) + 2) if f"Line {n}" not in labels)
+        name, ok = QInputDialog.getText(self, "Add Line", "Series name:", text=default)
+        name = name.strip()
+        if not ok or not name:
+            return
+        if name in labels:
+            QMessageBox.warning(self, "Name taken", f'A line named "{name}" already exists.')
+            return
+        self.analysis.lines.append(LineInfo(label=name, color_hint="", origin="human"))
+        if self._calibration_complete():
+            self._enter_line(len(self.analysis.lines) - 1)
+        self._update_panel()
+
+    def _delete_line(self, idx: int) -> None:
+        """Remove line `idx` with its waypoints and trace, once the human confirms."""
+        label = self.analysis.lines[idx].label
+        answer = QMessageBox.question(self, "Delete line", f'Delete line "{label}" and its trace?')
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        if self._phase == _TRACING:
+            self._clear_line_graphics()
+        for items in self._finished_items.values():
+            for item in items:
+                self._scene.removeItem(item)
+        self._traced.pop(label, None)
+        self._traced_segs.pop(label, None)
+        del self.analysis.lines[idx]
+        self._line_waypoints = {
+            (i - 1 if i > idx else i): w for i, w in self._line_waypoints.items() if i != idx
+        }
+        # Redraw the finished traces: their fallback palette colors follow line order.
+        self._finished_items = {}
+        for i, line in enumerate(self.analysis.lines):
+            for seg in self._traced_segs.get(line.label, []):
+                self._finished_items.setdefault(i, []).extend(self._draw_segment(seg, self._line_color(i)))
+
+        if self._line_idx > idx:
+            self._line_idx -= 1
+        if self._phase == _TRACING and self._line_idx < len(self.analysis.lines):
+            self._enter_line(self._line_idx)
+        elif self._phase == _TRACING:  # deleted the last line while on it
+            self._phase = _DONE
+            self._waypoints = []
+            self._last_cost = None
+            self._refresh_pixmap()
+        self._update_panel()
 
     def _on_finish(self) -> None:
         if self._phase != _TRACING or not self._waypoints:
             return
+        self.analysis.lines[self._line_idx].origin = "human"
         if self._segments:
             label = self.analysis.lines[self._line_idx].label
             self._traced[label] = np.vstack(self._segments)
@@ -543,6 +619,7 @@ class TracingApp(QMainWindow):
         if self._phase != _TRACING or not self._waypoints:
             return
         self._unfinish_current_line_if_needed()
+        self.analysis.lines[self._line_idx].origin = "human"
         self._waypoints.pop()
         self._line_waypoints[self._line_idx] = list(self._waypoints)
         if self._waypoint_items:
@@ -563,14 +640,12 @@ class TracingApp(QMainWindow):
         if not self._calibration_complete():
             QMessageBox.warning(
                 self, "Calibration incomplete",
-                "Finish calibrating all four axis ticks before saving.",
+                "Finish calibrating all four axis ticks before exporting.",
             )
             return
-        write_csv(
-            Path(self.output_path), self.analysis, self._traced,
-            tuple(self._x_calib), tuple(self._y_calib), self._image_path,
-        )
-        QMessageBox.information(self, "Saved", f"Traces written to:\n{self.output_path}")
+        store_traces(self.analysis, self._traced)
+        write_csv(Path(self.output_path), self.analysis, self._image_path)
+        QMessageBox.information(self, "Exported", f"Traces written to:\n{self.output_path}")
         self.close()
 
     # ------------------------------------------------------------------
@@ -643,24 +718,52 @@ class TracingApp(QMainWindow):
                 return step
         return _TRACING if self._line_idx < len(self.analysis.lines) else _DONE
 
+    def _complete_calib_step(self, step: str, col: int, row: int) -> None:
+        """Set `step`'s tick at (col, row) and move on to the first step still needing
+        the human (the same one while its value is missing), entering a line once calibrated."""
+        self._set_calib_point(step, col, row)
+        self._phase = self._next_calib_phase()
+        if self._phase == _TRACING:
+            self._enter_line(self._line_idx)
+
     def _set_calib_point(self, step: str, col: int, row: int) -> None:
+        """Place `step`'s tick at (col, row); it calibrates its axis once it also has a value."""
         self._calib_positions[step] = (col, row)
-        if step == _CALIB_X0:
-            value = self.analysis.x_ticks[0].value
-            self._x_calib[0] = (col, value)
-            self._set_calib_cross(step, col, row, f"x={_fmt_num(value)}")
-        elif step == _CALIB_X1:
-            value = self.analysis.x_ticks[1].value
-            self._x_calib[1] = (col, value)
-            self._set_calib_cross(step, col, row, f"x={_fmt_num(value)}")
-        elif step == _CALIB_Y0:
-            value = self.analysis.y_ticks[0].value
-            self._y_calib[0] = (row, value)
-            self._set_calib_cross(step, col, row, f"y={_fmt_num(value)}")
-        elif step == _CALIB_Y1:
-            value = self.analysis.y_ticks[1].value
-            self._y_calib[1] = (row, value)
-            self._set_calib_cross(step, col, row, f"y={_fmt_num(value)}")
+        self._calib_proposals.pop(step, None)
+        i = _CALIB_STEPS.index(step)
+        tick = (*self.analysis.x_ticks, *self.analysis.y_ticks)[i]
+        tick.pixel, tick.origin = (col, row), "human"
+        is_x = i < 2
+        calib = self._x_calib if is_x else self._y_calib
+        calib[i % 2] = None if tick.value is None else (col if is_x else row, tick.value)
+        self._set_calib_cross(step, col, row, f"{'x' if is_x else 'y'}={_fmt_num(tick.value)}")
+
+    def _restore_human_work(self) -> None:
+        """Keep what a human already approved (ticks, finished lines), offer agent tick
+        pixels as "?" proposals, and start at the first step still needing the human."""
+        ticks = (*self.analysis.x_ticks, *self.analysis.y_ticks)
+        for step, tick in zip(_CALIB_STEPS, ticks, strict=True):
+            if tick.pixel is None:
+                continue
+            col, row = self._to_pixel(*tick.pixel)
+            if tick.origin == "human":
+                self._set_calib_point(step, col, row)
+            else:
+                self._calib_proposals[step] = (col, row)
+                axis = "x" if step in (_CALIB_X0, _CALIB_X1) else "y"
+                self._set_calib_cross(step, col, row, f"{axis}={_fmt_num(tick.value)}?")
+
+        for idx, line in enumerate(self.analysis.lines):
+            if line.origin != "human" or not line.trace_pixels:
+                continue
+            path = np.array([(row, col) for col, row in line.trace_pixels])
+            self._traced[line.label] = path
+            self._traced_segs[line.label] = [path]
+            self._finished_items[idx] = self._draw_segment(path, self._line_color(idx))
+
+        lines = self.analysis.lines
+        self._line_idx = next((i for i, li in enumerate(lines) if li.label not in self._traced), len(lines))
+        self._phase = self._next_calib_phase()
 
     def _set_calib_cross(self, step: str, col: int, row: int, label: str) -> None:
         """(Re)draw the on-image cross marker for one calibration tick, replacing
@@ -670,18 +773,36 @@ class TracingApp(QMainWindow):
         self._calib_cross_items[step] = self._add_cross(col, row, label)
 
     def _on_calib_value_edited(self, step: str, value: float) -> None:
-        """A typed correction invalidates whatever pixel was already clicked
-        for this tick (it was calibrated against the old value), so clear
-        that point and jump back to prompt a fresh click."""
+        """A first value for a tick already clicked completes it. A typed correction
+        invalidates whatever pixel was already clicked for this tick (it was
+        calibrated against the old value), so clear that point and jump back
+        to prompt a fresh click."""
         ticks = self.analysis.x_ticks if step in (_CALIB_X0, _CALIB_X1) else self.analysis.y_ticks
         idx = 0 if step in (_CALIB_X0, _CALIB_Y0) else 1
-        ticks[idx].value = value
+        first_value = ticks[idx].value is None
+        ticks[idx].value = None if value == _NO_VALUE else value
+        other = ticks[1 - idx].value
+        if ticks[idx].value is not None and ticks[idx].value == other:
+            self.statusBar().showMessage("The two ticks on an axis need different values.", 5000)
+        if first_value:
+            if step in self._calib_positions:
+                self._complete_calib_step(step, *self._calib_positions[step])
+            else:
+                self._phase = step
+                if step in self._calib_proposals:
+                    axis = "x" if step in (_CALIB_X0, _CALIB_X1) else "y"
+                    label = f"{axis}={_fmt_num(ticks[idx].value)}?"
+                    self._set_calib_cross(step, *self._calib_proposals[step], label)
+            self._update_panel()
+            return
+        ticks[idx].pixel = None
 
         calib = self._x_calib if step in (_CALIB_X0, _CALIB_X1) else self._y_calib
         calib[idx] = None
         for item in self._calib_cross_items.pop(step, []):
             self._scene.removeItem(item)
         self._calib_positions.pop(step, None)
+        self._calib_proposals.pop(step, None)
 
         self._phase = step
         self._update_panel()
@@ -708,7 +829,7 @@ class TracingApp(QMainWindow):
             (self._y2_edit, self.analysis.y_ticks[1]),
         ):
             edit.blockSignals(True)
-            edit.setValue(tick.value)
+            edit.setValue(_NO_VALUE if tick.value is None else tick.value)
             edit.blockSignals(False)
         for combo, scale in (
             (self._x_scale_combo, self.analysis.x_scale),
@@ -725,12 +846,12 @@ class TracingApp(QMainWindow):
             edit.setText(text)
             edit.blockSignals(False)
 
-    def _on_params_changed(self) -> None:
-        self._live_params = self._live_params.model_copy(update={
-            "w_ridge": self._w_ridge_spin.value(),
-            "w_color": self._w_color_spin.value(),
-            "w_emb": self._w_emb_spin.value(),
-        })
+    def _on_weight_changed(self, field: str, value: float) -> None:
+        """Override just this weight on the current line; the others keep inheriting `params`."""
+        self._live_params = self._live_params.model_copy(update={field: value})
+        if self._phase == _TRACING:
+            setattr(self.analysis.lines[self._line_idx], field, value)
+            self._save_analysis()
         if self._phase == _TRACING and len(self._waypoints) >= 2:
             self._retrace_all_segments()
 
@@ -767,13 +888,15 @@ class TracingApp(QMainWindow):
             self._waypoints,
             trace_params,
             cache=self._cache,
+            color=self.analysis.lines[self._line_idx].color,
         )
         self.statusBar().clearMessage()
 
         self._clear_segment_graphics()
         self._segments = list(result.paths)
+        color = self._line_color(self._line_idx)
         for sub_path in result.paths:
-            self._draw_segment(sub_path)
+            self._segment_items += self._draw_segment(sub_path, color)
         self._last_cost = result.fine_cost
         self._refresh_pixmap()
         self._view.refresh_loupe()
@@ -786,6 +909,7 @@ class TracingApp(QMainWindow):
         inverted here."""
         bright_ridges = not checked
         self.analysis.params.bright_ridges = bright_ridges
+        self._save_analysis()
         self._live_params = self._live_params.model_copy(update={"bright_ridges": bright_ridges})
         if self._cache is not None:
             self._cache = self._cache.with_ridge(self.image_rgb, self._cache_params())
@@ -815,10 +939,11 @@ class TracingApp(QMainWindow):
         self._view.set_source_pixmap(pixmap)
         self._view.refresh_loupe()
 
-    def _draw_segment(self, path: np.ndarray) -> None:
+    def _draw_segment(self, path: np.ndarray, color: QColor) -> list:
+        """Draw a traced (row, col) path in `color`; returns the scene items drawn."""
+        items: list = []
         if len(path) < 2:
-            return
-        color = self._line_color(self._line_idx)
+            return items
         qp = QPainterPath()
         qp.moveTo(path[0, 1], path[0, 0])
         for r, c in path[1:]:
@@ -833,7 +958,7 @@ class TracingApp(QMainWindow):
             halo.setPen(pen)
             halo.setBrush(QBrush(Qt.BrushStyle.NoBrush))
             self._scene.addItem(halo)
-            self._segment_items.append(halo)
+            items.append(halo)
 
         line_pen = QPen(color, TRACE_WIDTH)
         line_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
@@ -843,7 +968,7 @@ class TracingApp(QMainWindow):
         item.setPen(line_pen)
         item.setBrush(QBrush(Qt.BrushStyle.NoBrush))
         self._scene.addItem(item)
-        self._segment_items.append(item)
+        items.append(item)
 
         # Positioned via setPos with ItemIgnoresTransformations (see _add_dot),
         # so each marker stays a constant screen size regardless of image resolution.
@@ -855,7 +980,8 @@ class TracingApp(QMainWindow):
             )
             dot.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
             dot.setPos(col, row)
-            self._segment_items.append(dot)
+            items.append(dot)
+        return items
 
     def _advance(self) -> None:
         next_idx = self._line_idx + 1
@@ -912,9 +1038,6 @@ class TracingApp(QMainWindow):
             return calib[i % 2] is not None
         return self.analysis.lines[step].label in self._traced
 
-    def _step_skipped(self, step) -> bool:
-        return step not in _CALIB_STEPS and self.analysis.lines[step].label in self._skipped
-
     def _step_current(self, step) -> bool:
         if step in _CALIB_STEPS:
             return self._phase == step
@@ -945,12 +1068,26 @@ class TracingApp(QMainWindow):
             ticks = self.analysis.x_ticks if step in (_CALIB_X0, _CALIB_X1) else self.analysis.y_ticks
             idx = 0 if step in (_CALIB_X0, _CALIB_Y0) else 1
             tick = ticks[idx]
+            if tick.value is None:
+                field = ("X1", "X2", "Y1", "Y2")[_CALIB_STEPS.index(step)]
+                if step in self._calib_positions:
+                    return f"Type the clicked tick's value into <b>{field}</b> below."
+                axis = "x" if step in (_CALIB_X0, _CALIB_X1) else "y"
+                return (
+                    f"Click a clearly labeled tick on the {axis} axis (far from the other one), "
+                    f"then type its value into <b>{field}</b> below."
+                )
+            if step in self._calib_proposals:
+                return (
+                    f"Suggested position for <b>{_fmt_num(tick.value)}</b> is marked "
+                    f"with <b>?</b>. Press <b>Enter</b> to accept, or click the tick to correct it."
+                )
             return f"Click the tick marked <b>{_fmt_num(tick.value)}</b> on the image."
         line = self.analysis.lines[step]
         return (
             f'<i>{line.color_hint}</i><br>'
-            f"Click waypoints along the line.<br>"
-            f"<b>F</b> finish &nbsp; <b>S</b> skip &nbsp; <b>Z</b> undo"
+            f"Click waypoints along the line, or keep the ones shown.<br>"
+            f"<b>Enter</b> finish &nbsp; <b>Z</b> undo"
         )
 
     def _build_step_row(self, step, status: str, current: bool) -> QWidget:
@@ -981,6 +1118,15 @@ class TracingApp(QMainWindow):
         title.setFont(f)
         header.addWidget(title, stretch=1)
 
+        if step not in _CALIB_STEPS:
+            delete = QToolButton()
+            delete.setText("✕")
+            delete.setToolTip("Delete this line and its trace")
+            delete.setAutoRaise(True)
+            # Deferred: deleting rebuilds the list, which destroys this button mid-signal.
+            delete.clicked.connect(lambda: QTimer.singleShot(0, lambda: self._delete_line(step)))
+            header.addWidget(delete)
+
         return row
 
     def _build_step_group_header(self, text: str) -> QWidget:
@@ -999,8 +1145,6 @@ class TracingApp(QMainWindow):
             status = "current"
         elif self._step_done(step):
             status = "done"
-        elif self._step_skipped(step):
-            status = "skipped"
         else:
             status = "pending"
 
@@ -1031,6 +1175,10 @@ class TracingApp(QMainWindow):
         self._add_step_group_header("Tracing")
         for step in range(len(self.analysis.lines)):
             self._add_step_row(step, current_row)
+        add_item = QListWidgetItem("  +  Add line")
+        add_item.setData(Qt.ItemDataRole.UserRole, _ADD_LINE)
+        add_item.setForeground(QColor("#2f6feb"))
+        self._step_list.addItem(add_item)
 
         self._step_list.setCurrentRow(current_row[0])
         self._step_list.blockSignals(False)
@@ -1039,6 +1187,10 @@ class TracingApp(QMainWindow):
         step = item.data(Qt.ItemDataRole.UserRole)
         if step is None:
             return  # group header row, not a step
+        if step == _ADD_LINE:
+            self._on_add_line()
+            self._refresh_step_list()  # re-select the current step if the dialog was cancelled
+            return
         self._jump_to_step(step)
 
     def _jump_to_step(self, step) -> None:
@@ -1125,9 +1277,11 @@ class TracingApp(QMainWindow):
     def _update_panel(self) -> None:
         self._sync_calib_fields()
 
-        if self._phase == _DONE:
+        if self._phase == _DONE and not self.analysis.lines:
+            self._instruction_label.setText("Calibrated. Click <b>+ Add line</b> in the list for each series to trace.")
+        elif self._phase == _DONE:
             self._instruction_label.setText(
-                "All steps complete. Click Save, or click any step above to adjust it."
+                "All steps complete. Export CSV, add another line, or click any step above to adjust it."
             )
         else:
             current_step = self._phase if self._phase in _CALIB_STEPS else self._line_idx
@@ -1135,8 +1289,10 @@ class TracingApp(QMainWindow):
 
         in_tracing = self._phase == _TRACING
         in_calib = self._phase in _CALIB_STEPS
-        self._skip_btn.setEnabled(in_tracing)
-        self._finish_btn.setEnabled(in_tracing and bool(self._waypoints))
+        self._accept_btn.setText("Accept Tick  [Enter]" if in_calib else "Finish Line  [Enter]")
+        self._accept_btn.setEnabled(
+            in_tracing and bool(self._waypoints) or self._phase in self._calib_proposals
+        )
         self._undo_btn.setEnabled(in_tracing and bool(self._waypoints))
         self._save_btn.setEnabled(bool(self._traced))
         # Ridge/color/embedding weights, simplification and the cost heatmap
@@ -1156,25 +1312,49 @@ class TracingApp(QMainWindow):
         self._global_toggles_group.setVisible(in_tracing)
 
         self._refresh_step_list()
+        self._save_analysis()
+
+    def _save_analysis(self) -> None:
+        """Write the human's edits (ticks, waypoints, weights, labels, traces) back to the analysis JSON."""
+        if self._analysis_path is None:
+            return
+        for idx, line in enumerate(self.analysis.lines):
+            if line.origin != "human":
+                continue  # keep the agent's estimates; they are snapped anew on each open
+            waypoints = self._line_waypoints.get(idx)
+            line.waypoints = [(col, row) for row, col in waypoints] if waypoints else None
+        store_traces(self.analysis, self._traced)
+        self._analysis_path.write_text(self.analysis.model_dump_json(indent=2), encoding="utf-8")
+
+    def closeEvent(self, event) -> None:
+        self._save_analysis()
+        super().closeEvent(event)
 
 
 # ---------------------------------------------------------------------------
 # Helper
 # ---------------------------------------------------------------------------
 
-def write_csv(
-    path: Path,
-    analysis: GraphAnalysis,
-    traced: dict[str, np.ndarray],
-    x_calib: tuple[tuple[int, float], tuple[int, float]],
-    y_calib: tuple[tuple[int, float], tuple[int, float]],
-    image_path: str | None = None,
-) -> None:
-    """Write traced (row, col) pixel paths as a data-space CSV, via `to_data`.
+def store_traces(analysis: GraphAnalysis, traced: dict[str, np.ndarray]) -> None:
+    """Set each line's trace_pixels from its traced (row, col) path, and its data-space
+    trace via `to_data` using the analysis's tick pixels (None while any tick lacks one).
+    No Qt, so it's testable headlessly."""
+    (x0, x1), (y0, y1) = analysis.x_ticks, analysis.y_ticks
+    calibrated = all(t.pixel is not None and t.value is not None for t in (x0, x1, y0, y1))
+    for line in analysis.lines:
+        path = traced.get(line.label)
+        line.trace_pixels = [(int(col), int(row)) for row, col in path] if path is not None else None
+        if path is None or not calibrated:
+            line.trace = None
+            continue
+        x_calib = ((x0.pixel[0], x0.value), (x1.pixel[0], x1.value))
+        y_calib = ((y0.pixel[1], y0.value), (y1.pixel[1], y1.value))
+        points = (to_data(col, row, x_calib, y_calib, analysis.x_scale, analysis.y_scale) for row, col in path)
+        line.trace = [(float(f"{x:.6g}"), float(f"{y:.6g}")) for x, y in points]
 
-    No Qt dependency — pulled out of `TracingApp._on_save` so the whole
-    calibrate -> trace -> save pipeline is testable headlessly.
-    """
+
+def write_csv(path: Path, analysis: GraphAnalysis, image_path: str | None = None) -> None:
+    """Export each line's data-space trace (see `store_traces`) as a CSV with a metadata header."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", newline="", encoding="utf-8") as f:
         if analysis.title:
@@ -1192,10 +1372,9 @@ def write_csv(
             f.write(f"# line.{li.label}: {li.color_hint}\n")
         writer = csv.writer(f)
         writer.writerow(["line", "x", "y"])
-        for label, pixels in traced.items():
-            for row, col in pixels:
-                x, y = to_data(col, row, x_calib, y_calib, analysis.x_scale, analysis.y_scale)
-                writer.writerow([label, f"{x:.6g}", f"{y:.6g}"])
+        for li in analysis.lines:
+            for x, y in li.trace or []:
+                writer.writerow([li.label, f"{x:.6g}", f"{y:.6g}"])
 
 
 def _to_pixmap(arr: np.ndarray) -> QPixmap:
