@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1050 200" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <!-- Axes with two ticks per axis -->
+    <g id="axes" stroke="#222" stroke-width="3" stroke-linecap="round" fill="none">
+      <path d="M20,10 V140 H170"/>
+      <path d="M60,140 v7 M140,140 v7 M20,110 h-7 M20,40 h-7"/>
+    </g>
+    <path id="traceA" d="M45,120 C80,120 100,40 160,35"/>
+    <path id="traceB" d="M45,50 C90,40 115,135 160,120"/>
+    <path id="cross" d="M-5,-5 L5,5 M-5,5 L5,-5" stroke-width="2.5" stroke-linecap="round"/>
+    <marker id="head" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#222"/>
+    </marker>
+  </defs>
+
+  <rect width="1050" height="200" rx="12" fill="#fff"/>
+
+  <!-- 1: chart image -->
+  <g transform="translate(20,25)">
+    <rect x="0" y="0" width="180" height="160" rx="8" fill="#fafafa" stroke="#ccc"/>
+    <use href="#axes" xlink:href="#axes"/>
+    <use href="#traceA" xlink:href="#traceA" fill="none" stroke="#1a9a7a" stroke-width="4" stroke-linecap="round"/>
+    <use href="#traceB" xlink:href="#traceB" fill="none" stroke="#f28c28" stroke-width="4" stroke-linecap="round"/>
+  </g>
+
+  <!-- 2: agent places calibration ticks and waypoints -->
+  <g transform="translate(310,25)">
+    <rect x="0" y="0" width="180" height="160" rx="8" fill="#fafafa" stroke="#ccc"/>
+    <use href="#axes" xlink:href="#axes"/>
+    <use href="#traceA" xlink:href="#traceA" fill="none" stroke="#1a9a7a" stroke-width="4" stroke-linecap="round"/>
+    <use href="#traceB" xlink:href="#traceB" fill="none" stroke="#f28c28" stroke-width="4" stroke-linecap="round"/>
+    <g stroke="#5a4fcf">
+      <use href="#cross" xlink:href="#cross" x="60" y="140"/>
+      <use href="#cross" xlink:href="#cross" x="140" y="140"/>
+      <use href="#cross" xlink:href="#cross" x="20" y="110"/>
+      <use href="#cross" xlink:href="#cross" x="20" y="40"/>
+    </g>
+    <g stroke="#d62728">
+      <use href="#cross" xlink:href="#cross" x="45" y="120"/>
+      <use href="#cross" xlink:href="#cross" x="73.9" y="102.6"/>
+      <use href="#cross" xlink:href="#cross" x="160" y="35"/>
+      <use href="#cross" xlink:href="#cross" x="45" y="50"/>
+      <use href="#cross" xlink:href="#cross" x="123.8" y="109.6"/>
+      <use href="#cross" xlink:href="#cross" x="160" y="120"/>
+    </g>
+  </g>
+
+  <!-- 3: traced lines over the faded originals -->
+  <g transform="translate(600,25)">
+    <rect x="0" y="0" width="180" height="160" rx="8" fill="#fafafa" stroke="#ccc"/>
+    <use href="#axes" xlink:href="#axes"/>
+    <g fill="none" stroke-width="14" stroke-linecap="round" opacity="0.3">
+      <use href="#traceA" xlink:href="#traceA" stroke="#1a9a7a"/>
+      <use href="#traceB" xlink:href="#traceB" stroke="#f28c28"/>
+    </g>
+    <use href="#traceA" xlink:href="#traceA" fill="none" stroke="#1a9a7a" stroke-width="4" stroke-linecap="round"/>
+    <use href="#traceB" xlink:href="#traceB" fill="none" stroke="#f28c28" stroke-width="4" stroke-linecap="round"/>
+    <g fill="none" stroke="#222" stroke-width="1.5" stroke-linecap="round">
+      <use href="#traceA" xlink:href="#traceA"/>
+      <use href="#traceB" xlink:href="#traceB"/>
+    </g>
+  </g>
+
+  <!-- 4: x/y table -->
+  <g transform="translate(890,25)">
+    <rect x="0" y="0" width="140" height="160" rx="8" fill="#fff" stroke="#999" stroke-width="3"/>
+    <path d="M1.5,30 V8 a6.5,6.5 0 0 1 6.5,-6.5 H132 a6.5,6.5 0 0 1 6.5,6.5 V30 z" fill="#dbe4fb"/>
+    <g stroke="#bbb" stroke-width="1.5">
+      <path d="M70,1.5 V158.5"/>
+      <path d="M1.5,30 H138.5 M1.5,56 H138.5 M1.5,82 H138.5 M1.5,108 H138.5 M1.5,134 H138.5"/>
+    </g>
+    <g font-size="22" font-weight="bold" fill="#222" text-anchor="middle">
+      <text x="35" y="23">x</text>
+      <text x="105" y="23">y</text>
+    </g>
+    <g stroke="#888" stroke-width="7" stroke-linecap="round">
+      <path d="M18,43 H52 M88,43 H122 M18,69 H52 M88,69 H122 M18,95 H52 M88,95 H122 M18,121 H52 M88,121 H122 M18,147 H52 M88,147 H122"/>
+    </g>
+  </g>
+
+  <!-- Arrows -->
+  <g stroke="#222" stroke-width="3" fill="none" marker-end="url(#head)">
+    <path d="M215,105 H293"/>
+    <path d="M505,105 H583"/>
+    <path d="M795,105 H873"/>
+  </g>
+  <g font-size="16" font-weight="bold" fill="#222" text-anchor="middle">
+    <text x="254" y="132">agent VLM</text>
+    <text x="544" y="132">MCP tracer</text>
+    <text x="834" y="132">save</text>
+  </g>
+
+  <!-- Icons: robot head (agent), half-traced parabola with pencil (tracer), floppy disk (save) -->
+  <g fill="none" stroke="#222" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+    <g transform="translate(254,72)">
+      <rect x="-14" y="-13" width="28" height="26" rx="4"/>
+      <path d="M0,-13 V-18"/>
+      <circle cx="0" cy="-20" r="2.5" fill="#222"/>
+      <rect x="-20" y="-6" width="6" height="11" rx="1.5" fill="#222"/>
+      <rect x="14" y="-6" width="6" height="11" rx="1.5" fill="#222"/>
+      <circle cx="-6" cy="-3" r="3.5" fill="#222" stroke="none"/>
+      <circle cx="6" cy="-3" r="3.5" fill="#222" stroke="none"/>
+      <circle cx="-4.8" cy="-4.2" r="1.2" fill="#fff" stroke="none"/>
+      <circle cx="7.2" cy="-4.2" r="1.2" fill="#fff" stroke="none"/>
+      <path d="M-5,6 q5,3 10,0" stroke-width="2"/>
+    </g>
+    <g transform="translate(540,72)">
+      <path d="M-15,-14 Q-6,19.6 3,12.9" stroke-width="3.2"/>
+      <path d="M3,12.9 Q9,8.4 15,-14" stroke-width="2.2" stroke-dasharray="2.5 3.5" opacity="0.55"/>
+      <path d="M-18.5,-17.5 l7,7 M-18.5,-10.5 l7,-7 M-3.5,10.5 l7,7 M-3.5,17.5 l7,-7 M11.5,-17.5 l7,7 M11.5,-10.5 l7,-7" stroke-width="3"/>
+      <path d="M3,12.9 L7.7,8.1 L21.8,3.1 L23.8,8.8 L9.7,13.8 z" fill="#222" stroke-width="2"/>
+      <path d="M7.7,8.1 L9.7,13.8 M19,4.1 L21,9.8" stroke="#fff" stroke-width="1.5"/>
+    </g>
+    <g transform="translate(834,72)">
+      <path d="M-14,-14 H8 L14,-8 V14 H-14 z"/>
+      <path d="M-8,-14 V-6 H6 V-14"/>
+      <rect x="-8" y="3" width="16" height="11"/>
+    </g>
+  </g>
+</svg>

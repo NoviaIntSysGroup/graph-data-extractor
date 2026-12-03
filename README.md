@@ -1,5 +1,8 @@
 <p align="center">
-    <img src="images/logo.png" alt="graph-data-extractor logo" width="256px" >   
+    <picture>
+        <source media="(max-width: 600px)" srcset="images/workflow_narrow.svg">
+        <img src="images/workflow.svg" alt="chart image -> agent VLM places calibration ticks and waypoints -> MCP tracer traces the lines -> save to an x/y table" width="800">
+    </picture>
 </p>
 
 <h2 align="center"> Easy data extraction from graphs </h2>
